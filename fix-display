@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# fix-display — recover the 48" LG OLED (DP-2) when it drops to "No Signal".
+#
+# Failure mode this fixes:
+#   X still believes DP-2 is configured -- `xrandr` reports it primary at
+#   3840x2160+0+0 -- but the panel shows no signal, because the DP link was
+#   dropped (DPMS power-off / idle blank) and never renegotiated. Re-applying
+#   the mode X already thinks is set is a NO-OP, so the only thing that works
+#   is forcing a real modeset: drop the output, then bring it back.
+#
+# Always disables HDMI-1: it carries a stale/phantom EDID that reports
+# "connected" even with nothing attached. Letting it light a second 4K head
+# pins the GPU memory clock at max (~75W idle).
+#
+# Background is repainted with feh, not xsetroot: picom composites the root
+# from a pixmap (_XROOTPMAP_ID), which xsetroot does not set.
+#
+# See ~/.config/i3/DISPLAY-NOTES.md for the full hardware map.
+#
+# Usage:
+#   fix-display              recover at 3840x2160@60 (the safe default)
+#   fix-display 120          recover at a specific refresh rate
+#   fix-display --status     print current output state, change nothing
+#
+# Bound to $mod+Shift+d in ~/.config/i3/config. Safe to run repeatedly, and
+# safe to run over SSH -- it finds the session's X credentials on its own.
+
+# No `pipefail`, precautionary only: the checks below are `cmd | grep -q`, and
+# `grep -q` exits on first match, which can SIGPIPE the writer and (under pipefail)
+# turn a successful match into a nonzero pipeline. MEASURED 2026-08-08: this does
+# NOT currently happen -- xrandr's output fits the pipe buffer and both variants
+# return 0 on a match. Omitted anyway because nothing here needs pipefail and the
+# failure mode would be silent. Not the cause of any observed bug.
+set -u
+
+PRIMARY=DP-2
+PHANTOM=HDMI-1
+MODE=3840x2160
+LOG="$HOME/.cache/fix-display.log"
+BG="$HOME/.config/i3/black.png"
+
+log() { printf '%s  %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; }
+
+# --- Resolve X credentials -------------------------------------------------
+# Under a keybind these are inherited; over SSH they are not. Read them back
+# out of the running i3 process rather than hardcoding, so this survives a
+# different display number or a non-gdm Xauthority path.
+if [ -z "${DISPLAY:-}" ] || [ -z "${XAUTHORITY:-}" ]; then
+    i3pid=$(pgrep -x i3 | head -1)
+    if [ -n "$i3pid" ] && [ -r "/proc/$i3pid/environ" ]; then
+        env_of() { tr '\0' '\n' <"/proc/$i3pid/environ" | sed -n "s/^$1=//p" | head -1; }
+        [ -z "${DISPLAY:-}" ]    && DISPLAY=$(env_of DISPLAY)
+        [ -z "${XAUTHORITY:-}" ] && XAUTHORITY=$(env_of XAUTHORITY)
+    fi
+fi
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-/run/user/$(id -u)/gdm/Xauthority}"
+
+if ! xrandr --query >/dev/null 2>&1; then
+    log "FAIL: cannot talk to X (DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY)"
+    echo "fix-display: cannot talk to X on $DISPLAY" >&2
+    exit 1
+fi
+
+# --- --status: report and exit --------------------------------------------
+if [ "${1:-}" = "--status" ]; then
+    echo "DISPLAY=$DISPLAY  XAUTHORITY=$XAUTHORITY"
+    xrandr --listmonitors
+    xrandr --query | grep -E '^[A-Z]+-[0-9]+ (connected|disconnected)'
+    echo "--- DPMS ---"
+    xset -q | sed -n '/DPMS/,$p'
+    exit 0
+fi
+
+RATE="${1:-60}"
+
+log "=== start (rate=$RATE, DISPLAY=$DISPLAY) ==="
+log "before: $(xrandr --listmonitors | tr '\n' ' ')"
+
+# --- 1. Wake the output, then re-assert "never power off" ------------------
+# Policy: the panel is NEVER powered off. Idle blanking is purely the black
+# software screensaver (monitortimeout/idle_monitor.py, 1h). A powered panel
+# never drops the DP link, so there is nothing to renegotiate on wake.
+#
+# CAREFUL: `xset dpms force on` is NOT read-only -- xset calls DPMSEnable()
+# before DPMSForceLevel(), so it silently ENABLES DPMS. Left that way, the
+# recovery key would re-arm the very blanking it was pressed to fix.
+#
+# ORDER MATTERS: `dpms 0 0 0` can itself enable DPMS, so `-dpms` goes LAST.
+xset dpms force on 2>/dev/null   # wake it now
+xset s reset 2>/dev/null
+xset s off dpms 0 0 0 -dpms 2>/dev/null
+
+if xset -q 2>/dev/null | grep -q 'DPMS is Enabled'; then
+    log "WARN: DPMS still enabled after -dpms; something else is re-arming it"
+fi
+
+# --- 2. Wait for the connector to be electrically present ------------------
+# The DP handshake lags; probing too early is what leaves DP-2 dark at boot.
+for _ in $(seq 1 20); do
+    xrandr --query 2>/dev/null | grep -q "^$PRIMARY connected" && break
+    sleep 0.5
+done
+if ! xrandr --query 2>/dev/null | grep -q "^$PRIMARY connected"; then
+    # Genuinely no link: the EDID is gone, so X reports e.g.
+    #   DP-2 disconnected primary 3840x2160+0+0 ... 0mm x 0mm
+    # -- note it can still be holding a stale mode. Nothing to modeset onto;
+    # the panel has to come back electrically first.
+    state=$(xrandr --query 2>/dev/null | grep "^$PRIMARY " | head -1)
+    log "FAIL: $PRIMARY not connected after 10s -- $state"
+    echo "fix-display: $PRIMARY reports DISCONNECTED (no EDID) after 10s." >&2
+    echo "  $state" >&2
+    echo "  The panel is powered off, asleep, or the KVM is switched away." >&2
+    echo "  Power it on / switch the KVM back, then run this again." >&2
+    exit 1
+fi
+
+# --- 3. Force a real modeset ----------------------------------------------
+# Dropping the output first is the whole point: without it, X sees the
+# requested mode as already active and does nothing.
+xrandr --output "$PRIMARY" --off 2>/dev/null
+sleep 1
+
+if ! xrandr --output "$PRIMARY" --mode "$MODE" --rate "$RATE" --primary --pos 0x0 \
+            --output "$PHANTOM" --off 2>/dev/null; then
+    log "WARN: ${MODE}@${RATE} rejected, falling back to --auto"
+    xrandr --output "$PRIMARY" --auto --primary --pos 0x0 --output "$PHANTOM" --off 2>/dev/null
+fi
+sleep 1
+
+# --- 4. Restore honest DPI -------------------------------------------------
+# A modeset recomputes the screen size from the bogus EDID mm, landing on ~203
+# DPI. Pango sizes are in POINTS, so that doubles every font (i3 bar 93px vs
+# 44px). The 48" 16:9 panel is ~41.8" wide => ~92 true DPI, so 96 is correct.
+# Xft.dpi is deliberately NOT touched here -- that belongs to ~/bin/display-zoom.
+xrandr --dpi 96 2>/dev/null
+
+# --- 5. Repaint the root ---------------------------------------------------
+# picom shows its default grey unless _XROOTPMAP_ID is set, so feh, not xsetroot.
+[ -f "$BG" ] && feh --no-fehbg --bg-scale "$BG" >/dev/null 2>&1
+
+# --- 6. Report -------------------------------------------------------------
+after=$(xrandr --listmonitors | tr '\n' ' ')
+log "after:  $after"
+
+if xrandr --query | grep -q "^$PRIMARY connected primary $MODE"; then
+    log "OK: $PRIMARY lit at ${MODE}@${RATE}"
+    echo "fix-display: $PRIMARY lit at ${MODE}@${RATE}"
+else
+    log "WARN: $PRIMARY did not come back as expected -- $after"
+    echo "fix-display: $PRIMARY did not come back as expected." >&2
+    echo "  Try a different rate, e.g.: fix-display 59.94" >&2
+    exit 1
+fi
