@@ -1,0 +1,15 @@
+#!/bin/sh
+# After a KVM switch X can see DP-2 as connected but with no mode set ("No Signal"). Run fix-display then.
+# Uses `xrandr --current` (no hardware probe). i3/X only.
+FIX=${FIX:-$(dirname "$(readlink -f "$0")")/fix-display}
+export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/run/user/$(id -u)/gdm/Xauthority}"
+dark() {
+  pgrep -x i3 >/dev/null || return 1
+  xrandr --current 2>/dev/null | awk '/^DP-2 connected/ { c=1; if ($0 !~ /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) d=1 } END { exit !(c && d) }'
+}
+while :; do
+  sleep "${INTERVAL:-3}"
+  # twice in a row, so a modeset in progress is left alone
+  if dark && sleep 2 && dark; then echo "DP-2 connected with no mode; fixing"; "$FIX" || sleep 20; fi
+  [ -n "${ONCE:-}" ] && break
+done

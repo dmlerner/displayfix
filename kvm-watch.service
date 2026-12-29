@@ -1,0 +1,10 @@
+[Unit]
+Description=Relight DP-2 after a KVM switch
+
+[Service]
+ExecStart=%h/gdrive/life/devtools/displayfix/kvm-watch
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

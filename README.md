@@ -157,3 +157,10 @@ i3 -C -c ~/.config/i3/config
 - `../monitortimeout/` — the idle screensaver daemon and its timeout config
 - `~/bin/display-zoom` — app scaling via `Xft.dpi` (normal/far/very-far)
 - `~/.config/i3/DISPLAY-NOTES.md` — original 2026-06-03 debugging notes
+
+## Self-recovery after a KVM switch (2026-12-16)
+
+`kvm-watch` (user unit `kvm-watch.service`) polls `xrandr --current` every 3 s under i3 and runs
+`fix-display` when DP-2 is connected with no mode set. It does not catch the other case, where X still
+believes a mode is set (use `$mod+Shift+d`). On a rebuild:
+`systemctl --user link ~/gdrive/life/devtools/displayfix/kvm-watch.service && systemctl --user enable --now kvm-watch`
