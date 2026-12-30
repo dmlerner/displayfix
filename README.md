@@ -160,7 +160,25 @@ i3 -C -c ~/.config/i3/config
 
 ## Self-recovery after a KVM switch (2026-12-16)
 
-`kvm-watch` (user unit `kvm-watch.service`) polls `xrandr --current` every 3 s under i3 and runs
-`fix-display` when DP-2 is connected with no mode set. It does not catch the other case, where X still
-believes a mode is set (use `$mod+Shift+d`). On a rebuild:
+`kvm-watch` (user unit `kvm-watch.service`) polls `xrandr --current` every 3 s under i3 (no hardware
+probe during idle) and runs `fix-display` when DP-2 is connected with no mode set. It does not catch
+the case where X still believes a mode is set (use `$mod+Shift+d`).
+
+On 2026-12-29 it was updated to also run `xrandr --query` (up to twice, 3 s apart) when the KVM USB
+peripherals attach (`/dev/input/by-id` appears) and `DP-2` is not lit, so a missed HPD event after a
+headless boot or KVM switch gets refreshed and relit automatically (or logged clearly as still
+`disconnected` if the DP link itself did not come up).
+
+On a rebuild:
 `systemctl --user link ~/gdrive/life/devtools/displayfix/kvm-watch.service && systemctl --user enable --now kvm-watch`
+
+### What the 2026-12-29 failure proved
+
+- If `journalctl --user -u kvm-watch` logs `KVM USB present, but DP-2 still disconnected after probe`
+  and `$mod+Shift+d` fails after 10 s with `DP-2 disconnected`, the KVM/DisplayPort video link did
+  not come up electrically (USB switched, video did not). Neither `xrandr --query` nor `fix-display`
+  can modeset a dead link; unplugging and replugging the KVM/DP connection restored `DFP-5: connected`
+  and `kvm-watch` then lit `DP-2` automatically in 2 s.
+- Do **not** trust `/sys/class/drm/card0-DP-2/status` or its `edid` file on this NVIDIA proprietary
+  driver: it reports `disconnected` (0-byte EDID) even while `DP-2` is lit at `3840x2160@60`. Trust
+  `xrandr` and `~/.local/share/xorg/Xorg.0.log`.

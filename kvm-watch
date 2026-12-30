@@ -1,14 +1,70 @@
 #!/bin/sh
-# After a KVM switch X can see DP-2 as connected but with no mode set ("No Signal"). Run fix-display then.
-# Uses `xrandr --current` (no hardware probe). i3/X only.
+# After a KVM switch:
+#   1) X can see DP-2 as connected with no mode set ("No Signal"). Run fix-display then.
+#   2) X can miss HPD completely and stay stale at DP-2 disconnected (e.g. after a headless boot).
+#      On KVM USB attach (0->1), probe `xrandr --query` once (and one retry) so X refreshes state,
+#      then run fix-display if DP-2 is connected without a mode.
+# Polling uses `xrandr --current` (no hardware probe) so disconnected idle never spams Xorg.0.log.
+# i3/X only.
 FIX=${FIX:-$(dirname "$(readlink -f "$0")")/fix-display}
+KVM_DIR=${KVM_DIR:-/dev/input/by-id}
+PROBE_DELAY=${PROBE_DELAY:-3}
 export DISPLAY="${DISPLAY:-:0}" XAUTHORITY="${XAUTHORITY:-/run/user/$(id -u)/gdm/Xauthority}"
-dark() {
-  pgrep -x i3 >/dev/null || return 1
-  xrandr --current 2>/dev/null | awk '/^DP-2 connected/ { c=1; if ($0 !~ /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) d=1 } END { exit !(c && d) }'
+
+i3_running() {
+  pgrep -x i3 >/dev/null
 }
+
+dp2_state() {
+  # prints: lit | nomode | disconnected | unknown
+  i3_running || { echo unknown; return; }
+  out=$(xrandr --current 2>/dev/null) || { echo unknown; return; }
+  [ -n "$out" ] || { echo unknown; return; }
+  printf '%s\n' "$out" | awk '
+    /^DP-2 connected/ { c=1; if ($0 ~ /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) lit=1 }
+    END { if (lit) print "lit"; else if (c) print "nomode"; else print "disconnected" }'
+}
+
+dark() {
+  [ "$(dp2_state)" = "nomode" ]
+}
+
+kvm_present() {
+  [ -d "$KVM_DIR" ]
+}
+
+probe_on_kvm_return() {
+  i3_running || return 0
+  sleep "$PROBE_DELAY"
+  st=$(dp2_state)
+  case "$st" in lit|unknown) return 0 ;; esac
+  echo "KVM USB attached (DP-2=$st); probing xrandr --query (attempt 1)"
+  xrandr --query >/dev/null 2>&1 || return 1
+  st=$(dp2_state)
+  if [ "$st" = "disconnected" ]; then
+    sleep "$PROBE_DELAY"
+    echo "DP-2 still disconnected; probing xrandr --query (attempt 2)"
+    xrandr --query >/dev/null 2>&1 || return 1
+    st=$(dp2_state)
+  fi
+  case "$st" in
+    lit) echo "DP-2 already lit after probe" ;;
+    nomode) echo "DP-2 connected with no mode after probe; fixing"; "$FIX" || sleep 20 ;;
+    *) echo "KVM USB present, but DP-2 still $st after probe" ;;
+  esac
+}
+
+prev_kvm=0
 while :; do
   sleep "${INTERVAL:-3}"
+  if kvm_present; then
+    if [ "$prev_kvm" -eq 0 ]; then
+      prev_kvm=1
+      probe_on_kvm_return
+    fi
+  else
+    prev_kvm=0
+  fi
   # twice in a row, so a modeset in progress is left alone
   if dark && sleep 2 && dark; then echo "DP-2 connected with no mode; fixing"; "$FIX" || sleep 20; fi
   [ -n "${ONCE:-}" ] && break
